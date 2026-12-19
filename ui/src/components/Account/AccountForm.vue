@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, provide } from "vue";
 import { ErrorMessage } from "frappe-ui";
-import { CommitKey, FormLayout, NO_COMMIT } from "@framework/ui/components/FormLayout";
+import { CommitKey, FormLayout, NO_COMMIT } from "@framework/ui/FormLayout";
 import AppendActionsTable from "./AppendActionsTable.vue";
 import { accountLayout } from "./accountLayout";
 import { serverErrorMessage } from "../../utils/serverError";
 import type { AccountFormProps } from "./types";
 
-const props = defineProps<AccountFormProps>();
+const props = withDefaults(defineProps<AccountFormProps>(), { showAppendActions: true });
+
+defineSlots<{
+	/** Host settings, right under the Settings section. The host sets the spacing. */
+	settings?: (props: { doc: AccountFormProps["controller"]["doc"] }) => unknown;
+}>();
 
 provide(CommitKey, NO_COMMIT);
 
@@ -19,8 +24,9 @@ const errorMessage = computed(() => serverErrorMessage(props.controller.error));
 <template>
 	<div class="flex flex-col text-ink-gray-8">
 		<FormLayout v-model:doc="controller.doc" :layout="layout" />
+		<slot name="settings" :doc="controller.doc" />
 
-		<div class="mt-5 border-t border-outline-elevation-2 pt-5">
+		<div v-if="showAppendActions" class="mt-5 border-t border-outline-elevation-2 pt-5">
 			<div class="text-base-medium text-ink-gray-9">Append Actions</div>
 			<div class="mt-6">
 				<AppendActionsTable :controller="controller" />

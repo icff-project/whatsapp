@@ -2,18 +2,32 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { Button, LoadingIndicator, Tooltip, dayjsLocal } from "frappe-ui";
+import FlowAnswers from "./FlowAnswers.vue";
+import TemplateButtons from "./TemplateButtons.vue";
 import TemplateContent from "./TemplateContent.vue";
 import { formatWhatsAppMessage } from "../../utils/formatMessage";
 import { contentTypeFromMime, documentMeta, documentName, hasCaption } from "../../utils/media";
-import type { MessageBubbleProps, WhatsAppDirection, WhatsAppMessage } from "./types";
+import type {
+	MessageBubbleProps,
+	WhatsAppDirection,
+	WhatsAppMessage,
+	WhatsAppTemplateButton,
+} from "./types";
 
 const props = withDefaults(defineProps<MessageBubbleProps>(), {
 	senderName: "Contact",
 	youLabel: "You",
 	reactedByLabel: "Reacted by",
+	canReply: true,
 	replyLabel: "Reply",
 	replyingToLabel: "Replying to",
 	failedMessageLabel: "Failed to send message",
+	flowSubmittedLabel: "Form submitted",
+	flowSensitiveLabel: "Hidden: the form marks this answer as sensitive",
+	flowYesLabel: "Yes",
+	flowNoLabel: "No",
+	flowOneFileLabel: "1 file",
+	flowFilesLabel: "{0} files",
 });
 
 const emit = defineEmits<{
@@ -21,8 +35,24 @@ const emit = defineEmits<{
 	"jump-to": [name: string];
 }>();
 
-/** No stored column: a message is a reply iff it points at another message's id. */
-const isReply = computed(() => Boolean(props.message.context_message_id));
+/**
+ * No stored column: a message is a reply iff it points at another message's id, or the server
+ * resolved what it replies to (a Flow response can arrive without a context id).
+ */
+const isReply = computed(() =>
+	Boolean(props.message.context_message_id || props.message.reply_to)
+);
+
+const isFlowSend = computed(
+	() =>
+		props.message.direction === "Outgoing" &&
+		Boolean(props.message.flow) &&
+		!props.message.is_template
+);
+
+const flowSendButtons = computed<WhatsAppTemplateButton[]>(() => [
+	{ button_type: "Flow", button_text: props.message.flow_cta || "" },
+]);
 
 const contentType = computed(() => contentTypeFromMime(props.message.mime_type));
 
@@ -47,13 +77,13 @@ function nameFor(direction?: WhatsAppDirection) {
 		:data-direction="message.direction"
 	>
 		<div
-			class="flex w-full items-center gap-1 group-data-[direction=Outgoing]/bubble:flex-row-reverse"
+			class="flex w-full items-center gap-1 has-[[data-slot=reactions]]:mb-3 group-data-[direction=Outgoing]/bubble:flex-row-reverse"
 		>
 			<!-- no `overflow-hidden`: it would clip the reaction chip that hangs below the edge,
 			     and `break-words` already contains a long unbroken URL -->
 			<div
 				:id="message.name"
-				class="relative w-fit min-w-0 max-w-full break-words rounded-6 bg-surface-gray-1 px-2.5 py-1.5 text-p-base text-ink-gray-9 shadow-[inset_0_0_0.25px_0.25px_rgba(0,0,0,0.03)] has-[[data-slot=reactions]]:mb-3 group-data-[direction=Outgoing]/bubble:bg-surface-gray-2"
+				class="relative w-fit min-w-0 max-w-full break-words rounded-6 bg-surface-gray-1 px-2.5 py-1.5 text-p-base text-ink-gray-9 shadow-[inset_0_0_0.25px_0.25px_rgba(0,0,0,0.03)] group-data-[direction=Outgoing]/bubble:bg-surface-gray-2"
 			>
 				<!--
 					reply_message/reply_to_* only: `header`/`footer` describe *this* message's template.
@@ -86,10 +116,21 @@ function nameFor(direction?: WhatsAppDirection) {
 					:footer="message.footer"
 					:buttons="message.buttons"
 				/>
-				<div
-					v-else-if="contentType == 'text'"
-					v-html="formatWhatsAppMessage(message.message)"
+				<FlowAnswers
+					v-else-if="message.flow_answers"
+					:answers="message.flow_answers"
+					:flow-name="message.flow_name"
+					:submitted-label="flowSubmittedLabel"
+					:sensitive-label="flowSensitiveLabel"
+					:yes-label="flowYesLabel"
+					:no-label="flowNoLabel"
+					:one-file-label="flowOneFileLabel"
+					:files-label="flowFilesLabel"
 				/>
+				<div v-else-if="contentType == 'text'" class="flex flex-col gap-2">
+					<div v-html="formatWhatsAppMessage(message.message)" />
+					<TemplateButtons v-if="isFlowSend" :buttons="flowSendButtons" />
+				</div>
 				<div v-else-if="contentType == 'image'">
 					<a :href="message.media_url" target="_blank" rel="noopener noreferrer">
 						<img
@@ -174,13 +215,15 @@ function nameFor(direction?: WhatsAppDirection) {
 				Beside the coloured body and centred on it, so the pair tracks the bubble rather
 				than the taller body-plus-footer column. Revealed by focus as well as hover, and
 				inert to the pointer until then: an invisible button must not be clickable, but
-				must still be reachable by keyboard.
+				must still be reachable by keyboard. Replies and reactions point at WhatsApp's id for
+				the message, so a message WhatsApp has not taken yet has none.
 			-->
 			<div
-				v-if="message.status != 'Failed'"
+				v-if="message.message_id"
 				class="pointer-events-none flex shrink-0 items-center gap-0.5 opacity-0 group-hover/bubble:pointer-events-auto group-hover/bubble:opacity-100 group-focus-within/bubble:pointer-events-auto group-focus-within/bubble:opacity-100"
 			>
 				<Button
+					v-if="canReply"
 					variant="ghost"
 					size="xs"
 					:tooltip="replyLabel"
@@ -228,6 +271,16 @@ function nameFor(direction?: WhatsAppDirection) {
 					aria-hidden="true"
 				/>
 			</template>
+
+			<!-- agent-facing, so outside the body: the contact saw only the button -->
+			<span
+				v-if="isFlowSend && message.flow_name"
+				class="flex min-w-0 items-center gap-1"
+				:title="message.flow_name"
+			>
+				<span class="lucide-clipboard-list size-3 shrink-0" aria-hidden="true" />
+				<span class="truncate">{{ message.flow_name }}</span>
+			</span>
 
 			<!-- readable rather than hover-only: a send failure is the one thing worth reading -->
 			<span v-if="message.status == 'Failed'" class="min-w-0 break-words text-ink-red-6">

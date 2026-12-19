@@ -2,6 +2,7 @@
 # See license.txt
 
 import json
+import os
 import secrets
 from unittest.mock import patch
 
@@ -92,7 +93,7 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 	def _make_setting(self):
 		sett = frappe.get_single("WA Settings")
 		sett.whatsapp_api_url = "https://graph.facebook.com"
-		sett.whatsapp_api_version = "v22.0"
+		sett.whatsapp_api_version = "v26.0"
 		sett.webhook_verify_token = "test_verify"
 		sett.webhook_secret = "test_secret"
 		sett.save()
@@ -180,6 +181,16 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError) as cm:
 			doc.validate()
 		self.assertIn("blocked profile", str(cm.exception).lower())
+
+	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.send_message")
+	def test_outgoing_refused_for_disabled_account(self, mock_send):
+		acc = self._make_account()
+		frappe.get_doc("WA Account", acc).update({"disabled": 1}).save()
+		doc = frappe.get_doc(self._make_outgoing(account=acc, message="Hello"))
+		with self.assertRaises(frappe.ValidationError) as cm:
+			doc.insert()
+		self.assertIn("disabled", str(cm.exception))
+		mock_send.assert_not_called()
 
 	# -------------------------------------------------------------------------
 	# from auto-fill
@@ -692,7 +703,7 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.send_message")
 	def test_template_header_media_uploaded_when_missing(self, mock_send, mock_upload):
-		"""Template header media is uploaded on first send when handle missing."""
+		"""Sending a media template uploads a message id and leaves the approval handle alone."""
 		mock_upload.return_value = {"id": "h_handle_001"}
 		mock_send.return_value = {"messages": [{"id": "wa_th_001"}]}
 		self._make_setting()
@@ -710,13 +721,17 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 		doc.submit()
 
 		mock_upload.assert_called_once()
-		handle = frappe.db.get_value("WA Template", tmpl, "header_media_handle")
-		self.assertEqual(handle, "h_handle_001")
+		self.assertEqual(doc.media_id, "h_handle_001")
+		self.assertFalse(frappe.db.get_value("WA Template", tmpl, "header_media_handle"))
+		payload = mock_send.call_args.args[0]
+		header = next(row for row in payload["template"]["components"] if row["type"] == "header")
+		self.assertEqual(header["parameters"][0]["image"]["id"], "h_handle_001")
 
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.send_message")
-	def test_template_header_media_skipped_when_cached(self, mock_send, mock_upload):
-		"""Template header media is NOT re-uploaded when handle already cached."""
+	def test_template_header_media_uploaded_when_approval_handle_exists(self, mock_send, mock_upload):
+		"""An approval handle is not a send id, so the sample is still uploaded for the message."""
+		mock_upload.return_value = {"id": "send_media_002"}
 		mock_send.return_value = {"messages": [{"id": "wa_th_002"}]}
 		self._make_setting()
 
@@ -733,7 +748,9 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 		doc.insert()
 		doc.submit()
 
-		mock_upload.assert_not_called()
+		mock_upload.assert_called_once()
+		self.assertEqual(frappe.db.get_value("WA Template", tmpl, "header_media_handle"), "existing_handle")
+		self.assertEqual(doc.media_id, "send_media_002")
 
 	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
 	def test_template_header_media_upload_failure_fails_send(self, mock_upload):
@@ -759,6 +776,57 @@ class IntegrationTestWAMessage(IntegrationTestCase):
 
 		self.assertEqual(doc.status, "Failed")
 		self.assertIn("Header upload rejected", doc.error_message)
+
+	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
+	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.send_message")
+	def test_template_header_media_reused_across_sends(self, mock_send, mock_upload):
+		"""A second send of the same template from the same account reuses the uploaded media id."""
+		mock_upload.return_value = {"id": "send_media_once"}
+		mock_send.return_value = {"messages": [{"id": "wa_th_reuse"}]}
+		self._make_setting()
+
+		file_name = self._make_file("reuse.png", b"reuse_bytes")
+		tmpl = self._make_template(header_type="Image", header_media=file_name)
+		account = self._make_account()
+		for _i in range(2):
+			doc = frappe.get_doc(self._make_outgoing(account=account, is_template=1, whatsapp_template=tmpl))
+			doc.insert()
+			doc.submit()
+			self.assertEqual(doc.media_id, "send_media_once")
+
+		mock_upload.assert_called_once()
+
+	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
+	def test_template_header_missing_file_fails_send(self, mock_upload):
+		"""A template whose sample file is gone marks the message Failed instead of only raising."""
+		self._make_setting()
+		tmpl = self._make_template(header_type="Image", header_media="/files/_test_gone.png")
+		doc = frappe.get_doc(self._make_outgoing(is_template=1, whatsapp_template=tmpl))
+		doc.insert()
+
+		with self.assertRaises(frappe.ValidationError):
+			doc.submit()
+
+		mock_upload.assert_not_called()
+		self.assertEqual(doc.status, "Failed")
+		self.assertTrue(doc.error_message)
+
+	@patch("whatsapp.whatsapp.api.whatsapp.WhatsApp.upload_media")
+	def test_template_header_file_gone_from_disk_fails_send(self, mock_upload):
+		"""A File row whose content is gone from disk marks the message Failed."""
+		self._make_setting()
+		file_name = self._make_file("gone_from_disk.png", b"bytes")
+		os.remove(frappe.get_doc("File", file_name).get_full_path())
+		tmpl = self._make_template(header_type="Image", header_media=file_name)
+		doc = frappe.get_doc(self._make_outgoing(is_template=1, whatsapp_template=tmpl))
+		doc.insert()
+
+		with self.assertRaises(frappe.ValidationError):
+			doc.submit()
+
+		mock_upload.assert_not_called()
+		self.assertEqual(doc.status, "Failed")
+		self.assertTrue(doc.error_message)
 
 	# -------------------------------------------------------------------------
 	# interactive messages
@@ -1004,7 +1072,7 @@ class IntegrationTestAppendActions(IntegrationTestCase):
 		super().setUp()
 		frappe.set_user("Administrator")
 
-	def _account_with_action(self, trigger_on="Incoming", extra_actions=()) -> str:
+	def _account_with_action(self, trigger_on="Incoming", extra_actions=(), action=None) -> str:
 		uid = frappe.generate_hash(length=6)
 		account = frappe.get_doc(
 			doctype="WA Account",
@@ -1015,17 +1083,14 @@ class IntegrationTestAppendActions(IntegrationTestCase):
 			app_id="test_app",
 			access_token="test_token",
 		)
-		account.append(
-			"append_actions",
-			{
-				"append_to": "Print Heading",
-				"trigger_on": trigger_on,
-				"sender_field": "description",
-				"sender_name_field": "print_heading",
-			},
-		)
-		for action in extra_actions:
-			account.append("append_actions", action)
+		action = action or {
+			"append_to": "Print Heading",
+			"sender_field": "description",
+			"sender_name_field": "print_heading",
+		}
+		account.append("append_actions", {"trigger_on": trigger_on, **action})
+		for extra in extra_actions:
+			account.append("append_actions", extra)
 		return account.insert().name
 
 	def _profile(self, account: str, phone: str = "+14155552671") -> str:
@@ -1075,6 +1140,55 @@ class IntegrationTestAppendActions(IntegrationTestCase):
 		self.assertEqual(frappe.db.get_value("Print Heading", created[0], "description"), "+14155552671")
 		links = frappe.get_doc("WA Profile", profile).links
 		self.assertIn(("Print Heading", created[0]), {(link.link_doctype, link.link_name) for link in links})
+
+	def test_action_without_sender_mappings_still_creates_the_record(self):
+		from whatsapp.whatsapp.doctype.wa_message.wa_message import process_append_actions
+
+		account = self._account_with_action(action={"append_to": "ToDo", "message_field": "description"})
+		profile = self._profile(account)
+		doc = self._incoming(account, profile)
+		doc.reference_doctype = doc.reference_docname = None
+
+		process_append_actions(doc, trigger_on="Incoming")
+
+		self.assertEqual(doc.reference_doctype, "ToDo")
+		self.assertEqual(frappe.db.get_value("ToDo", doc.reference_docname, "description"), "hello")
+
+	def test_managed_doctype_row_is_left_to_the_host(self):
+		from whatsapp.whatsapp.doctype.wa_message.wa_message import process_append_actions
+
+		account = self._account_with_action()
+		profile = self._profile(account)
+		doc = self._incoming(account, profile)
+		doc.reference_doctype = doc.reference_docname = None
+
+		with patch(
+			"whatsapp.whatsapp.doctype.wa_message.wa_message.get_managed_doctypes",
+			return_value=["Print Heading"],
+		):
+			process_append_actions(doc, trigger_on="Incoming")
+
+		self.assertEqual(self._created_for(profile), [])
+		self.assertIsNone(doc.reference_doctype)
+
+	def test_unmanaged_rows_still_run_beside_a_managed_one(self):
+		from whatsapp.whatsapp.doctype.wa_message.wa_message import process_append_actions
+
+		account = self._account_with_action(
+			extra_actions=[{"append_to": "ToDo", "trigger_on": "Incoming", "message_field": "description"}]
+		)
+		profile = self._profile(account)
+		doc = self._incoming(account, profile)
+		doc.reference_doctype = doc.reference_docname = None
+
+		with patch(
+			"whatsapp.whatsapp.doctype.wa_message.wa_message.get_managed_doctypes",
+			return_value=["Print Heading"],
+		):
+			process_append_actions(doc, trigger_on="Incoming")
+
+		self.assertEqual(self._created_for(profile), [])
+		self.assertEqual(doc.reference_doctype, "ToDo")
 
 	def test_message_that_already_has_a_reference_creates_nothing(self):
 		from whatsapp.whatsapp.doctype.wa_message.wa_message import process_append_actions
@@ -1158,11 +1272,16 @@ class IntegrationTestAppendActions(IntegrationTestCase):
 		process_append_actions(doc, trigger_on="Incoming")
 
 		self.assertEqual(doc.reference_doctype, "Print Heading")
-		self.assertTrue(
-			frappe.db.exists(
-				"Activity Log", {"subject": self._display_name(profile), "ip_address": "+14155552671"}
-			)
+		# Activity Log rows live in the site's SQLite log database, not in the table
+		# frappe.db.exists() reads, and a rollback does not reach them.
+		logged = frappe.get_all(
+			"Activity Log",
+			filters={"subject": self._display_name(profile), "ip_address": "+14155552671"},
+			pluck="name",
 		)
+		for name in logged:
+			self.addCleanup(frappe.delete_doc, "Activity Log", name, force=True)
+		self.assertTrue(logged)
 
 	def test_outgoing_uses_the_recipient_not_the_business_number(self):
 		from whatsapp.whatsapp.doctype.wa_message.wa_message import process_append_actions

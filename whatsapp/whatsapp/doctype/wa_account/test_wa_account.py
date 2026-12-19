@@ -9,9 +9,17 @@ from frappe.tests import IntegrationTestCase
 
 from whatsapp.whatsapp.doctype.wa_account.wa_account import (
 	check_webhook_subscription,
+	ensure_webhook_subscription,
+	get_account_usage,
 	get_append_field_options,
+	get_settings_permissions,
 	subscribe_webhook,
+	unsubscribe_webhook,
 )
+
+CLIENT = "whatsapp.whatsapp.doctype.wa_account.wa_account._get_whatsapp_client"
+SUBSCRIBED = {"data": [{"whatsapp_business_api_data": {"id": "app_1", "name": "My App"}}]}
+UNSUBSCRIBED = {"data": []}
 
 # On IntegrationTestCase, the doctype test records and all
 # link-field test record dependencies are recursively loaded
@@ -85,18 +93,44 @@ class IntegrationTestWAAccount(IntegrationTestCase):
 		self.assertFalse(self._default())
 		self.assertFalse(frappe.db.exists("WA Account", account.name))
 
+	@patch("whatsapp.whatsapp.doctype.wa_account.wa_account._get_whatsapp_client")
+	def test_deleting_an_account_unsubscribes_the_app_from_its_waba(self, get_client):
+		self._account("A")
+		account = self._account("B")
+		account.db_set("business_id", "waba_deleted")
+
+		account.delete()
+
+		get_client.return_value.unsubscribe_app.assert_called_once_with()
+
+	@patch("whatsapp.whatsapp.doctype.wa_account.wa_account._get_whatsapp_client")
+	def test_deleting_one_of_two_accounts_on_a_waba_keeps_the_subscription(self, get_client):
+		first = self._account("A")
+		second = self._account("B")
+		first.db_set("business_id", "waba_shared")
+		second.db_set("business_id", "waba_shared")
+
+		second.delete()
+
+		get_client.return_value.unsubscribe_app.assert_not_called()
+
+	@patch("whatsapp.whatsapp.doctype.wa_account.wa_account._get_whatsapp_client")
+	def test_a_meta_error_does_not_stop_the_delete(self, get_client):
+		get_client.return_value.unsubscribe_app.side_effect = requests.HTTPError("Code 190: bad token")
+		self._account("A")
+		account = self._account("B")
+		account.db_set("business_id", "waba_bad_token")
+
+		account.delete()
+
+		self.assertFalse(frappe.db.exists("WA Account", account.name))
+
 	def _append_action(self, account, **mapping):
 		account.append(
 			"append_actions",
 			{"append_to": "Contact", "trigger_on": "Incoming", **mapping},
 		)
 		return account
-
-	def test_append_action_needs_the_sender_mappings(self):
-		account = self._append_action(self._account("A"))
-
-		with self.assertRaises(frappe.MandatoryError):
-			account.save()
 
 	def test_append_action_rejects_a_field_the_target_doctype_lacks(self):
 		account = self._append_action(
@@ -227,3 +261,133 @@ class IntegrationTestWAAccount(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError) as ctx:
 			subscribe_webhook(account.name)
 		self.assertIn("Code 200", str(ctx.exception))
+
+	@patch(CLIENT)
+	def test_ensure_leaves_a_subscribed_account_alone(self, get_client):
+		client = get_client.return_value
+		client.get_subscribed_apps.return_value = SUBSCRIBED
+		account = self._account("1")
+		account.db_set({"business_id": "waba_1", "app_id": "app_1"})
+
+		result = ensure_webhook_subscription(account.name)
+
+		client.subscribe_app.assert_not_called()
+		self.assertTrue(result["subscribed"])
+		self.assertEqual(result["action"], "none")
+
+	@patch(CLIENT)
+	def test_ensure_subscribes_an_unsubscribed_account(self, get_client):
+		client = get_client.return_value
+		client.get_subscribed_apps.side_effect = [UNSUBSCRIBED, SUBSCRIBED]
+		account = self._account("1")
+		account.db_set({"business_id": "waba_1", "app_id": "app_1"})
+
+		result = ensure_webhook_subscription(account.name)
+
+		client.subscribe_app.assert_called_once_with()
+		self.assertTrue(result["subscribed"])
+		self.assertEqual(result["action"], "subscribed")
+
+	@patch(CLIENT)
+	def test_ensure_returns_a_meta_error_instead_of_throwing(self, get_client):
+		client = get_client.return_value
+		client.get_subscribed_apps.return_value = UNSUBSCRIBED
+		client.subscribe_app.side_effect = requests.HTTPError("Code 200: missing permission")
+		account = self._account("1")
+		account.db_set("business_id", "waba_1")
+
+		result = ensure_webhook_subscription(account.name)
+
+		self.assertFalse(result["subscribed"])
+		self.assertIn("Code 200", result["error"])
+
+	def test_ensure_without_a_business_id_reports_instead_of_throwing(self):
+		account = self._account("1")
+
+		result = ensure_webhook_subscription(account.name)
+
+		self.assertFalse(result["subscribed"])
+		self.assertTrue(result["error"])
+
+	@patch(CLIENT)
+	def test_check_names_other_accounts_on_the_same_waba(self, get_client):
+		get_client.return_value.get_subscribed_apps.return_value = SUBSCRIBED
+		first, second = self._account("1"), self._account("2")
+		first.db_set("business_id", "waba_shared")
+		second.db_set("business_id", "waba_shared")
+
+		result = check_webhook_subscription(first.name)
+
+		self.assertEqual(result["shared_with"], [second.account_name])
+
+	@patch(CLIENT)
+	def test_unsubscribe_removes_the_app_then_rechecks(self, get_client):
+		client = get_client.return_value
+		client.get_subscribed_apps.return_value = UNSUBSCRIBED
+		account = self._account("1")
+		account.db_set({"business_id": "waba_1", "app_id": "app_1"})
+
+		result = unsubscribe_webhook(account.name)
+
+		client.unsubscribe_app.assert_called_once_with()
+		self.assertFalse(result["subscribed"])
+
+	@patch(CLIENT)
+	def test_unsubscribe_surfaces_meta_errors(self, get_client):
+		get_client.return_value.unsubscribe_app.side_effect = requests.HTTPError("Code 100: bad waba")
+		account = self._account("1")
+		account.db_set("business_id", "waba_1")
+
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			unsubscribe_webhook(account.name)
+		self.assertIn("Code 100", str(ctx.exception))
+
+	@patch(CLIENT)
+	def test_ensure_returns_an_unreachable_meta_instead_of_throwing(self, get_client):
+		get_client.return_value.get_subscribed_apps.side_effect = requests.ConnectionError("timed out")
+		account = self._account("1")
+		account.db_set("business_id", "waba_1")
+
+		result = ensure_webhook_subscription(account.name)
+
+		self.assertFalse(result["subscribed"])
+		self.assertIn("timed out", result["error"])
+
+	def test_webhook_changes_accept_only_post(self):
+		for method in (subscribe_webhook, unsubscribe_webhook, ensure_webhook_subscription):
+			self.assertEqual(list(frappe.allowed_http_methods_for_whitelisted_func[method]), ["POST"])
+
+	def test_account_usage_counts_what_links_to_the_account(self):
+		account = self._account("1")
+		frappe.get_doc(
+			doctype="WA Log", level="Info", event_type="API", message="x", account=account.name
+		).insert(ignore_permissions=True)
+
+		usage = get_account_usage(account.name)
+
+		self.assertEqual(usage["WA Log"], 1)
+		self.assertEqual(usage["WA Message"], 0)
+
+	def test_settings_permissions_cover_every_tab(self):
+		permissions = get_settings_permissions()
+
+		for doctype in ("WA Template", "WA Flow", "WA Account", "WA Settings"):
+			self.assertEqual(set(permissions[doctype]), {"read", "write"})
+		self.assertTrue(permissions["WA Account"]["write"])
+
+	def test_settings_endpoints_run_the_host_guards(self):
+		account = self._account("1")
+		get_hooks = frappe.get_hooks
+
+		def hooks(name, *args, **kwargs):
+			if name == "whatsapp_access_guard":
+				return [f"{__name__}._deny"]
+			return get_hooks(name, *args, **kwargs)
+
+		with patch("frappe.get_hooks", side_effect=hooks):
+			self.assertRaises(frappe.PermissionError, get_settings_permissions)
+			self.assertRaises(frappe.PermissionError, get_account_usage, account.name)
+
+
+def _deny():
+	frappe.throw("Not permitted", frappe.PermissionError)

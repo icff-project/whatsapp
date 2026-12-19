@@ -13,7 +13,10 @@ from whatsapp.whatsapp.doctype.wa_template.wa_template import (
 	_mark_deleted_templates,
 	_upsert_template,
 	create_template_and_push,
+	get_active_accounts,
+	get_doctype_columns,
 	get_sendable_templates,
+	get_variable_fields,
 )
 
 EXTRA_TEST_RECORD_DEPENDENCIES = []
@@ -128,6 +131,41 @@ class IntegrationTestWATemplate(WithoutHostAccessGuards, IntegrationTestCase):
 		self.assertTrue(log_exists, "expected a success WhatsApp Log row for the template push")
 
 	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_image_template_uploads_sample_before_create(self, MockWhatsApp):
+		"""A media header is uploaded with the resumable API before Meta creates the template."""
+		MockWhatsApp.return_value.upload_template_sample.return_value = "4::sample"
+		MockWhatsApp.return_value.create_template.return_value = {
+			"id": "tmpl_img",
+			"status": "PENDING",
+		}
+		account = self._make_account()
+		uid = frappe.generate_hash(length=6)
+		sample = frappe.get_doc(
+			doctype="File",
+			file_name=f"sample_{uid}.png",
+			is_private=0,
+			content=b"png-bytes",
+		).insert(ignore_permissions=True)
+
+		doc = frappe.get_doc(
+			doctype="WA Template",
+			template_label=f"_Test Image {uid}",
+			template_name=f"_test_image_{uid}",
+			template_type="Marketing",
+			language="en_US",
+			message="See the picture",
+			header_type="Image",
+			header_media=sample.file_url,
+			whatsapp_account=account,
+		).insert()
+
+		self.assertEqual(doc.header_media_handle, "4::sample")
+		MockWhatsApp.return_value.upload_template_sample.assert_called_once()
+		payload = MockWhatsApp.return_value.create_template.call_args.args[0]
+		header = next(row for row in payload["components"] if row["type"] == "HEADER")
+		self.assertEqual(header["example"]["header_handle"], ["4::sample"])
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
 	def test_repush_of_a_local_template_does_not_update_in_meta(self, MockWhatsApp):
 		"""The save right after a re-push carries a freshly assigned id; Meta refuses an edit of
 		a pending template, so that save must not try one."""
@@ -152,6 +190,57 @@ class IntegrationTestWATemplate(WithoutHostAccessGuards, IntegrationTestCase):
 		self.assertEqual(doc.whatsapp_template_id, "tmpl_456")
 		self.assertEqual(doc.status, "Pending")
 		MockWhatsApp.return_value.update_template.assert_not_called()
+
+	@patch("whatsapp.whatsapp.doctype.wa_template.wa_template.WhatsApp")
+	def test_variable_without_example_is_refused_before_meta(self, MockWhatsApp):
+		uid = frappe.generate_hash(length=6)
+		doc = frappe.get_doc(
+			doctype="WA Template",
+			template_label=f"_Test Example {uid}",
+			template_type="Utility",
+			language="en_US",
+			message="Hi {{customer_name}}",
+			whatsapp_account=self._make_account(),
+			template_variables=[{"variable_name": "customer_name", "variable_example": " "}],
+		)
+
+		with self.assertRaisesRegex(frappe.ValidationError, "customer_name"):
+			doc.insert()
+		MockWhatsApp.return_value.create_template.assert_not_called()
+
+		doc.template_variables[0].variable_example = "Asha"
+		MockWhatsApp.return_value.create_template.return_value = {"id": f"tmpl_{uid}", "status": "PENDING"}
+		doc.insert()
+		self.assertEqual(doc.status, "Pending")
+
+	def test_empty_text_header_is_left_out_of_the_payload(self):
+		from whatsapp.whatsapp.api.utils import build_create_template_payload
+
+		doc = frappe.new_doc("WA Template", template_label="No header", message="Hello")
+		self.assertEqual(doc.header_type, "Text")
+		self.assertEqual([c["type"] for c in build_create_template_payload(doc)["components"]], ["BODY"])
+
+		doc.header_text = "Order update"
+		self.assertEqual(build_create_template_payload(doc)["components"][0]["text"], "Order update")
+
+	def test_active_accounts_leave_out_disabled_ones(self):
+		active = self._make_account()
+		disabled = frappe.get_doc("WA Account", self._make_account()).update({"disabled": 1}).save().name
+
+		names = [account["name"] for account in get_active_accounts()]
+		self.assertIn(active, names)
+		self.assertNotIn(disabled, names)
+
+	def test_template_without_label_asks_for_it(self):
+		doc = frappe.get_doc(
+			doctype="WA Template",
+			template_type="Utility",
+			language="en_US",
+			message="Hello",
+			whatsapp_account=self._make_account(),
+		)
+		with self.assertRaisesRegex(frappe.MandatoryError, "Template label"):
+			doc.insert()
 
 	def test_sync_leaves_variable_field_empty_for_new_variables(self):
 		"""New variables introduced by Meta should start with empty variable_field."""
@@ -468,6 +557,42 @@ class IntegrationTestGetSendableTemplates(WithoutHostAccessGuards, IntegrationTe
 		plain = self._make_template("nobuttons", reference_doctype="ToDo")
 		template = next(t for t in get_sendable_templates("ToDo") if t.name == plain)
 		self.assertEqual(template["buttons"], [])
+
+	def test_reference_docname_fills_mapped_variables_and_leaves_the_rest(self):
+		"""The preview shows what `WA Message` will send: mapped values in, unmapped placeholders kept."""
+		todo = frappe.get_doc(doctype="ToDo", description="Call back").insert().name
+		bound = self._make_template(
+			"filled",
+			reference_doctype="ToDo",
+			message="Hi {{description}}, your code is {{code}}",
+			template_variables=[
+				{"variable_name": "description", "variable_example": "x", "variable_field": "description"},
+				{"variable_name": "code", "variable_example": "1234", "variable_field": ""},
+			],
+		)
+
+		row = next(t for t in get_sendable_templates("ToDo", todo) if t.name == bound)
+		self.assertEqual(row["message"], "Hi Call back, your code is {{code}}")
+		unfilled = next(t for t in get_sendable_templates("ToDo") if t.name == bound)
+		self.assertEqual(unfilled["message"], "Hi {{description}}, your code is {{code}}")
+
+	def test_reference_docname_needs_read_permission(self):
+		todo = frappe.get_doc(doctype="ToDo", description="Private").insert()
+		self._make_template("perm", reference_doctype="ToDo")
+		frappe.set_user("Guest")
+		with self.assertRaises(frappe.PermissionError):
+			get_sendable_templates("ToDo", todo.name)
+
+	def test_filters_narrow_the_list_but_cannot_widen_it(self):
+		kept = self._make_template("kept", reference_doctype="ToDo")
+		dropped = self._make_template("dropped", reference_doctype="ToDo")
+		pending = self._make_template("pending_filtered", status="Pending", reference_doctype="ToDo")
+
+		names = [t.name for t in get_sendable_templates("ToDo", filters={"name": ["in", [kept, pending]]})]
+		self.assertEqual(names, [kept])
+		self.assertNotIn(dropped, names)
+		widened = get_sendable_templates("ToDo", filters={"status": "Pending"})
+		self.assertNotIn(pending, [t.name for t in widened])
 
 
 class TestUtils:
@@ -834,3 +959,12 @@ class IntegrationTestRetiredLanguageCodePatch(IntegrationTestCase):
 		self.assertFalse(frappe.db.exists("WA Template", retired))
 		self.assertEqual(frappe.db.get_value("WA Template", kept, "language"), "en_GB")
 		self.assertEqual(frappe.db.get_value("WA Message", message, "whatsapp_template"), kept)
+
+
+class IntegrationTestVariableFields(IntegrationTestCase):
+	def test_fields_carry_their_label(self):
+		fields = {field["value"]: field["label"] for field in get_variable_fields("ToDo")}
+
+		self.assertEqual(fields["status"], "Status")
+		self.assertNotIn("description", fields)
+		self.assertEqual(get_doctype_columns("ToDo"), list(fields))

@@ -10,16 +10,15 @@ app_license = "mit"
 
 # required_apps = []
 
-# Each item in the list will be shown as an app in the apps page
-# add_to_apps_screen = [
-# 	{
-# 		"name": "whatsapp",
-# 		"logo": "/assets/whatsapp/logo.png",
-# 		"title": "WhatsApp",
-# 		"route": "/whatsapp",
-# 		"has_permission": "whatsapp.api.permission.has_app_permission"
-# 	}
-# ]
+add_to_apps_screen = [
+	{
+		"name": "whatsapp",
+		"logo": "/assets/whatsapp/images/logo.svg",
+		"title": "WhatsApp",
+		"route": "/app/wa-settings",
+		"has_permission": "whatsapp.whatsapp.api.permission.has_app_permission",
+	}
+]
 
 # Includes in <head>
 # ------------------
@@ -151,6 +150,10 @@ before_uninstall = "whatsapp.install.teardown_notification_channel"
 # client-facing message/template endpoint and throws to deny.
 # whatsapp_access_guard = ["crm.api.whatsapp.validate_access"]
 
+# Hosts that create records for some append-to doctypes themselves list them here; their
+# append action rows then only switch that on, and this app neither runs nor shows them.
+# whatsapp_managed_doctypes = ["CRM Lead", "CRM Deal"]
+
 # Document Events
 # ---------------
 # Hook on document methods and events
@@ -167,7 +170,10 @@ before_uninstall = "whatsapp.install.teardown_notification_channel"
 # ---------------
 
 scheduler_events = {
-	"daily": ["whatsapp.whatsapp.doctype.wa_template.wa_template.sync_all"],
+	"daily": [
+		"whatsapp.whatsapp.doctype.wa_template.wa_template.sync_all",
+		"whatsapp.whatsapp.flows.sync.sync_active_accounts",
+	],
 }
 
 # Testing

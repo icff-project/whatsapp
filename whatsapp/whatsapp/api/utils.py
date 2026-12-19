@@ -4,6 +4,9 @@ from typing import TypedDict, cast
 
 import frappe
 
+from whatsapp.whatsapp.api.meta_errors import describe_meta_error
+from whatsapp.whatsapp.flows.template_button import flow_button_payload, flow_button_row
+
 MIME_CONTENT_TYPE_MAP = {
 	"image/": "image",
 	"audio/": "audio",
@@ -79,6 +82,13 @@ def run_access_guards() -> None:
 		frappe.get_attr(method)()
 
 
+def get_managed_doctypes() -> list[str]:
+	"""Append-to doctypes a host app creates records for itself, from its
+	`whatsapp_managed_doctypes` hook. Their append action rows are the host's opt-in switch,
+	so this app neither runs them nor lists them in the account form's table."""
+	return frappe.get_hooks("whatsapp_managed_doctypes")
+
+
 def get_template_variables(text: str) -> list[str]:
 	if not text:
 		return []
@@ -149,9 +159,7 @@ def humanize_error_message(raw: str | None) -> str | None:
 		data = data[0] if data else {}
 
 	if isinstance(data, dict):
-		error = data.get("error", data)
-		if isinstance(error, dict):
-			return error.get("message") or error.get("error_user_msg") or error.get("title") or raw
+		return describe_meta_error(data.get("error", data)) or raw
 
 	return raw
 
@@ -193,7 +201,8 @@ def build_create_template_payload(doc) -> CreateTemplatePayload:
 	variable_format = getattr(doc, "variable_format", None) or "Named"
 	components = []
 
-	if doc.header_type:
+	# Text is the default header type, so a Text header with no text means the template has none
+	if doc.header_type and (doc.header_type != "Text" or doc.header_text):
 		header = {"type": "HEADER", "format": _to_meta(HEADER_TYPES, doc.header_type)}
 		if doc.header_type == "Text" and doc.header_text:
 			header["text"] = doc.header_text
@@ -219,6 +228,9 @@ def build_create_template_payload(doc) -> CreateTemplatePayload:
 		buttons_payload = []
 		for btn in doc.buttons:
 			if btn.button_type == "Copy Code":
+				continue
+			if btn.button_type == "Flow":
+				buttons_payload.append(flow_button_payload(btn))
 				continue
 			b = {"type": _to_meta(BUTTON_TYPES, btn.button_type), "text": btn.button_text}
 			if btn.button_type == "URL":
@@ -297,9 +309,22 @@ BUTTON_TYPES = {
 	"URL": "URL",
 	"VOICE_CALL": "Voice Call",
 	"PHONE_NUMBER": "Phone Number",
+	"FLOW": "Flow",
 }
 
 MEDIA_HEADER_TYPES = ("Image", "Document", "Video", "GIF")
+
+
+def get_header_media_file(file_ref: str | None):
+	"""File named by a WA Template header, whether the value is a File name or a URL."""
+	if not file_ref:
+		return None
+	if frappe.db.exists("File", file_ref):
+		return frappe.get_doc("File", file_ref)
+	name = frappe.db.get_value("File", {"file_url": file_ref}, "name")
+	if not name:
+		return None
+	return frappe.get_doc("File", name)
 
 
 def _to_local(mapping: dict[str, str], api_value: str, default: str = "") -> str:
@@ -352,6 +377,9 @@ def parse_whatsapp_template_to_doc(data: dict) -> ParsedTemplateDoc:
 
 		elif comp_type == "BUTTONS":
 			for btn in comp.get("buttons", []):
+				if btn.get("type") == "FLOW":
+					buttons.append(flow_button_row(btn))
+					continue
 				btn_url = btn.get("url", "")
 				buttons.append(
 					{
@@ -400,6 +428,7 @@ def build_template_message_payload(
 	template_doc,
 	body_parameters: dict[str, str] | None = None,
 	header_parameters: str | dict | None = None,
+	button_components: list[dict] | None = None,
 ) -> TemplateMessagePayload:
 	payload = {
 		"messaging_product": "whatsapp",
@@ -459,6 +488,8 @@ def build_template_message_payload(
 				],
 			}
 		)
+
+	components += button_components or []
 
 	if components:
 		payload["template"]["components"] = components

@@ -1,4 +1,4 @@
-import type { FormLayoutSchema } from "@framework/ui/components/FormLayout";
+import type { FormLayoutSchema } from "@framework/ui/FormLayout";
 import type { AccountController } from "./types";
 
 export function accountLayout(controller: AccountController): FormLayoutSchema {
@@ -16,12 +16,6 @@ export function accountLayout(controller: AccountController): FormLayoutSchema {
                   fieldtype: "Data",
                   label: "Account name",
                   placeholder: "Enter Account name",
-                },
-                {
-                  fieldname: "status",
-                  fieldtype: "Select",
-                  label: "Status",
-                  options: "Active\nInactive",
                 },
                 { fieldname: "app_id", fieldtype: "Data", label: "App ID", placeholder: "Enter App ID" },
               ],
@@ -51,7 +45,7 @@ export function accountLayout(controller: AccountController): FormLayoutSchema {
           ],
         },
         {
-          label: "Read Receipts",
+          label: "Settings",
           collapsible: false,
           columns: [
             {

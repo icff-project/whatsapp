@@ -8,6 +8,8 @@ import type { MessageListProps, ReactPayload, WhatsAppMessage } from "./types";
 const props = withDefaults(defineProps<MessageListProps>(), {
 	messages: () => [],
 	rowClass: "",
+	canReply: true,
+	windowOpen: true,
 	senderName: "Contact",
 	youLabel: "You",
 	reactedByLabel: "Reacted by",
@@ -21,6 +23,12 @@ const props = withDefaults(defineProps<MessageListProps>(), {
 	todayLabel: "Today",
 	yesterdayLabel: "Yesterday",
 	reactionEmojis: () => REACTION_EMOJIS,
+	flowSubmittedLabel: "Form submitted",
+	flowSensitiveLabel: "Hidden: the form marks this answer as sensitive",
+	flowYesLabel: "Yes",
+	flowNoLabel: "No",
+	flowOneFileLabel: "1 file",
+	flowFilesLabel: "{0} files",
 });
 
 const emit = defineEmits<{
@@ -56,6 +64,10 @@ const rows = computed<Row[]>(() => {
 	}
 	return out;
 });
+
+function ownReaction(message: WhatsAppMessage) {
+	return message.reactions?.find((reaction) => reaction.direction == "Outgoing")?.emoji;
+}
 
 // Scoped to this list: two lists on one page would otherwise fight over `document`, and a
 // docname shares the id namespace with every other element on the page.
@@ -174,19 +186,28 @@ onBeforeUnmount(() => {
 
 					<MessageBubble
 						:message="row.message"
+						:can-reply="canReply && windowOpen"
 						:sender-name="senderName"
 						:you-label="youLabel"
 						:reacted-by-label="reactedByLabel"
 						:reply-label="replyLabel"
 						:replying-to-label="replyingToLabel"
 						:failed-message-label="failedMessageLabel"
+						:flow-submitted-label="flowSubmittedLabel"
+						:flow-sensitive-label="flowSensitiveLabel"
+						:flow-yes-label="flowYesLabel"
+						:flow-no-label="flowNoLabel"
+						:flow-one-file-label="flowOneFileLabel"
+						:flow-files-label="flowFilesLabel"
 						@reply="emit('reply', $event)"
 						@jump-to="scrollToMessage"
 					>
 						<!-- the bubble owns the reveal and the Failed guard for this whole pair -->
 						<template #actions>
 							<ReactionPicker
+								v-if="windowOpen"
 								:emojis="reactionEmojis"
+								:selected="ownReaction(row.message)"
 								@select="
 									emit('react', { messageName: row.message.name, emoji: $event })
 								"
@@ -200,6 +221,11 @@ onBeforeUnmount(() => {
 									</template>
 								</Button>
 							</ReactionPicker>
+							<slot
+								name="actions"
+								:message="row.message"
+								:window-open="windowOpen"
+							/>
 						</template>
 					</MessageBubble>
 				</li>
